@@ -164,6 +164,8 @@ def _depends_on(tensor, ancestor, prod):
 def _fusable(graph):
     """(Add, Log, other operand) for every Add fed by a Log whose input does not depend on the other operand yet."""
     prod = {t: n for n in graph.node for t in n.output}
+    root = _identity_root(graph)
+    constants = {i.name for i in graph.initializer} | {t for n in graph.node if n.op_type == 'Constant' for t in n.output}
     found = []
     for add in (n for n in graph.node if n.op_type == 'Add'):
         for k, t in enumerate(add.input[:2]):
@@ -171,6 +173,10 @@ def _fusable(graph):
             if log is None or log.op_type != 'Log':
                 continue
             other = add.input[1 - k]
+            # DECISION: a constant operand comes out of no FullyConnected, so there is nothing to unfuse; rewriting
+            # it would give the initializer a second consumer (shared again) or, once untied, a copy the check can't follow
+            if root(other) in constants:
+                continue
             # already fixed, or impossible: other computed from this Log (log(a) + log(b) after fixing one side)
             if _depends_on(log.input[0], other, prod) or _depends_on(other, t, prod):
                 continue
@@ -239,12 +245,14 @@ def unfuse_inverse_sigmoid(onnx_path):
             continue   # the other side of this Add was fixed first (log(a) + log(b))
         base = log.name or log.output[0]
         # DECISION: zero in the Log input's type, float32 when shape inference cannot tell (RP-OD exports float32)
-        dtype = onnx.helper.tensor_dtype_to_np_dtype(types.get(log.input[0]) or onnx.TensorProto.FLOAT)
+        elem = types.get(log.input[0]) or onnx.TensorProto.FLOAT
+        dtype = onnx.helper.tensor_dtype_to_np_dtype(elem)
         zero, z, x = fresh(f'{base}_unfuse_zero'), fresh(f'{base}_unfuse_z'), fresh(f'{base}_unfuse_x')
         g.initializer.append(nh.from_array(np.array(0, dtype), zero))
         g.node.extend([oh.make_node('Mul', [other, zero], [z], name=z),
                        oh.make_node('Add', [log.input[0], z], [x], name=x)])
         log.input[0] = x
+        types[x] = elem   # the same Log may feed another Add: its next zero needs this type too
     _toposort(g)
     onnx.checker.check_model(model)
     onnx.save(model, str(onnx_path))
