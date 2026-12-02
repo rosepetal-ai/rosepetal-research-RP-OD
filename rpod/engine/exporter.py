@@ -16,6 +16,8 @@ import warnings
 from pathlib import Path
 
 import numpy as np
+import onnx
+from onnx import helper as oh, numpy_helper as nh
 import torch
 import torch.nn as nn
 
@@ -57,10 +59,195 @@ def export_onnx(net, model_name, names, imgsz, threshold, output_dir, check=Fals
         warnings.simplefilter('ignore')
         torch.onnx.export(_Exportable(fused), (x,), str(onnx_path), input_names=['images'], output_names=['dets', 'labels'],
                           opset_version=OPSET, dynamo=False)
+    untie_shared_initializers(onnx_path)
+    unfuse_inverse_sigmoid(onnx_path)
     (output_dir / 'config.json').write_text(json.dumps(platform_config(model_name, names, imgsz, threshold), indent=2))
     if check:
         _check(onnx_path, reference, x)
     return output_dir
+
+
+# The OpenVINO GPU plugin compiles shared weights wrong in fp16 (0 of 18 detections on a trained model, no error):
+# the decoder layers share query_pos_head, so every consumer of a weight gets its own copy (~+1 MB).
+def _identity_root(graph):
+    """Follows Identity chains back to their source tensor."""
+    ident = {n.output[0]: n.input[0] for n in graph.node if n.op_type == 'Identity'}
+
+    def root(name):
+        while name in ident:
+            name = ident[name]
+        return name
+    return root
+
+
+def _shared(graph):
+    """Initializers with more than one consumer (a graph output counts as one), directly or through Identity."""
+    inits = {i.name for i in graph.initializer}
+    root = _identity_root(graph)
+    uses = {}
+    for n in graph.node:
+        if n.op_type != 'Identity':
+            for t in n.input:
+                if root(t) in inits:
+                    uses[root(t)] = uses.get(root(t), 0) + 1
+    for o in graph.output:
+        if root(o.name) in inits:
+            uses[root(o.name)] = uses.get(root(o.name), 0) + 1
+    return sorted(k for k, v in uses.items() if v > 1)
+
+
+def shared_initializers(onnx_path):
+    """Names of the initializers with more than one consumer; [] once untied."""
+    return _shared(onnx.load(str(onnx_path)).graph)
+
+
+def untie_shared_initializers(onnx_path):
+    """Rewrites the ONNX in place: each consumer of a shared initializer reads its own copy, unused Identity nodes
+    go. Same outputs; a file with nothing shared is not touched."""
+    model = onnx.load(str(onnx_path))
+    g = model.graph
+    shared = set(_shared(g))
+    if not shared:
+        return
+    init = {i.name: i for i in g.initializer}
+    root = _identity_root(g)
+    names = {i.name for i in g.initializer} | {t for n in g.node for t in n.output} | {i.name for i in g.input}
+    copies = {}
+    for n in g.node:
+        if n.op_type == 'Identity':
+            continue
+        for j, t in enumerate(n.input):
+            r = root(t)
+            if r not in shared:
+                continue
+            k = copies.get(r, 0)
+            copies[r] = k + 1
+            if k == 0 and t == r:
+                continue   # the first direct consumer keeps the original
+            name = f'{r}__untied{k}'
+            while name in names:
+                name += '_'
+            names.add(name)
+            g.initializer.append(nh.from_array(nh.to_array(init[r]), name))
+            n.input[j] = name
+    while True:   # Identity nodes left with no consumer, then initializers nobody reads
+        used = {t for n in g.node for t in n.input} | {o.name for o in g.output}
+        dead = [n for n in g.node if n.op_type == 'Identity' and n.output[0] not in used]
+        if not dead:
+            break
+        for n in dead:
+            g.node.remove(n)
+    used = {t for n in g.node for t in n.input} | {o.name for o in g.output}
+    for i in [i for i in g.initializer if i.name not in used]:
+        g.initializer.remove(i)
+    onnx.checker.check_model(model)
+    onnx.save(model, str(onnx_path))
+
+
+# In fp32 the OpenVINO GPU plugin fuses the last pre_bbox_head layer, its bias, the Add of inverse_sigmoid and the
+# Sigmoid into one FullyConnected, and computes it wrong. Log(x) -> Log(x + 0*other) (exact for finite values) makes
+# the Log depend on the FullyConnected output, so the Add can no longer be its post-op.
+def _depends_on(tensor, ancestor, prod):
+    """True when `ancestor` is upstream of `tensor` (or is it)."""
+    seen, todo = set(), [tensor]
+    while todo:
+        t = todo.pop()
+        if t == ancestor:
+            return True
+        if t in seen or t not in prod:
+            continue
+        seen.add(t)
+        todo.extend(prod[t].input)
+    return False
+
+
+def _fusable(graph):
+    """(Add, Log, other operand) for every Add fed by a Log whose input does not depend on the other operand yet."""
+    prod = {t: n for n in graph.node for t in n.output}
+    found = []
+    for add in (n for n in graph.node if n.op_type == 'Add'):
+        for k, t in enumerate(add.input[:2]):
+            log = prod.get(t)
+            if log is None or log.op_type != 'Log':
+                continue
+            other = add.input[1 - k]
+            # already fixed, or impossible: other computed from this Log (log(a) + log(b) after fixing one side)
+            if _depends_on(log.input[0], other, prod) or _depends_on(other, t, prod):
+                continue
+            found.append((add, log, other))
+    return found
+
+
+def fusable_inverse_sigmoid(onnx_path):
+    """Names of the Add nodes still fusable into a FullyConnected; [] once unfused."""
+    return [add.name or add.output[0] for add, _, _ in _fusable(onnx.load(str(onnx_path)).graph)]
+
+
+def _toposort(graph):
+    """Stable topological order: a node goes after the producers of its inputs, otherwise keeps its place."""
+    nodes = list(graph.node)
+    prod = {t: i for i, n in enumerate(nodes) for t in n.output}
+    done, order = set(), []
+    for start in range(len(nodes)):
+        stack = [(start, False)]
+        while stack:
+            i, expanded = stack.pop()
+            if i in done:
+                continue
+            if expanded:
+                done.add(i)
+                order.append(nodes[i])
+                continue
+            stack.append((i, True))
+            for t in reversed(nodes[i].input):
+                if t in prod and prod[t] not in done:
+                    stack.append((prod[t], False))
+    order = [_copy(n) for n in order]   # detach before clearing the repeated field
+    del graph.node[:]
+    graph.node.extend(order)
+
+
+def _copy(node):
+    c = onnx.NodeProto()
+    c.CopyFrom(node)
+    return c
+
+
+def unfuse_inverse_sigmoid(onnx_path):
+    """Rewrites the ONNX in place: the input of every Log feeding an Add gets + 0*(the Add's other operand).
+    Same outputs; idempotent, a file with nothing fusable is not touched."""
+    model = onnx.load(str(onnx_path))
+    g = model.graph
+    names = {i.name for i in g.initializer} | {t for n in g.node for t in n.output} | {i.name for i in g.input}
+    types = {v.name: v.type.tensor_type.elem_type
+             for v in onnx.shape_inference.infer_shapes(model).graph.value_info} | \
+            {v.name: v.type.tensor_type.elem_type for v in list(g.input) + list(g.output)} | \
+            {i.name: i.data_type for i in g.initializer}
+
+    def fresh(base):
+        name = base
+        while name in names:
+            name += '_'
+        names.add(name)
+        return name
+
+    sites = _fusable(g)
+    if not sites:
+        return
+    for add, log, other in sites:
+        if _depends_on(other, log.output[0], {t: n for n in g.node for t in n.output}):
+            continue   # the other side of this Add was fixed first (log(a) + log(b))
+        base = log.name or log.output[0]
+        # DECISION: zero in the Log input's type, float32 when shape inference cannot tell (RP-OD exports float32)
+        dtype = onnx.helper.tensor_dtype_to_np_dtype(types.get(log.input[0]) or onnx.TensorProto.FLOAT)
+        zero, z, x = fresh(f'{base}_unfuse_zero'), fresh(f'{base}_unfuse_z'), fresh(f'{base}_unfuse_x')
+        g.initializer.append(nh.from_array(np.array(0, dtype), zero))
+        g.node.extend([oh.make_node('Mul', [other, zero], [z], name=z),
+                       oh.make_node('Add', [log.input[0], z], [x], name=x)])
+        log.input[0] = x
+    _toposort(g)
+    onnx.checker.check_model(model)
+    onnx.save(model, str(onnx_path))
 
 
 # float32 rounding, accumulated in another order by ONNX Runtime, moves a detection by up to ~1e-2 on a trained
