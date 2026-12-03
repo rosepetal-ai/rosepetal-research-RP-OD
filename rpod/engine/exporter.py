@@ -60,7 +60,7 @@ def export_onnx(net, model_name, names, imgsz, threshold, output_dir, check=Fals
         torch.onnx.export(_Exportable(fused), (x,), str(onnx_path), input_names=['images'], output_names=['dets', 'labels'],
                           opset_version=OPSET, dynamo=False)
     untie_shared_initializers(onnx_path)
-    unfuse_inverse_sigmoid(onnx_path)
+    unfuse_fc_add(onnx_path)
     (output_dir / 'config.json').write_text(json.dumps(platform_config(model_name, names, imgsz, threshold), indent=2))
     if check:
         _check(onnx_path, reference, x)
@@ -253,6 +253,83 @@ def unfuse_inverse_sigmoid(onnx_path):
                        oh.make_node('Add', [log.input[0], z], [x], name=x)])
         log.input[0] = x
         types[x] = elem   # the same Log may feed another Add: its next zero needs this type too
+    _toposort(g)
+    onnx.checker.check_model(model)
+    onnx.save(model, str(onnx_path))
+
+
+# More generally, in fp32 the plugin fuses into a FullyConnected any Add of its output with a non-constant operand
+# (the inverse_sigmoid Log above, the GatherElements anchors in DEIMv2). other -> other + 0*fc_out (exact for finite
+# values) makes that operand depend on the FullyConnected output, so the Add can no longer be its post-op.
+def _fc_adds(graph):
+    """(Add, FC output, other operand) for every Add of a FullyConnected output (MatMul/Gemm with a constant weight,
+    plus a constant bias or not) with a non-constant operand that does not depend on that output yet."""
+    prod = {t: n for n in graph.node for t in n.output}
+    root = _identity_root(graph)
+    constants = {i.name for i in graph.initializer} | {t for n in graph.node if n.op_type == 'Constant' for t in n.output}
+
+    def const(t):
+        return root(t) in constants
+
+    def matmul(t):
+        n = prod.get(t)
+        return n is not None and n.op_type in ('MatMul', 'Gemm') and const(n.input[1])
+
+    def fc(t):
+        n = prod.get(t)
+        if n is not None and n.op_type == 'Add' and len(n.input) == 2:   # bias
+            a, b = n.input
+            if (const(b) and matmul(a)) or (const(a) and matmul(b)):
+                return True
+        return matmul(t)
+
+    found = []
+    for add in (n for n in graph.node if n.op_type == 'Add' and len(n.input) == 2):
+        for k, t in enumerate(add.input):
+            other = add.input[1 - k]
+            # DECISION: Add(fc1, fc2) is left alone: rewriting one side turns the other into a new site, so the fix
+            # would not be idempotent in one pass; neither DEIMv2 nor RP-OD has that pattern at a failing site
+            if fc(t) and not const(other) and not fc(other) and not _depends_on(other, t, prod):
+                found.append((add, t, other))
+                break
+    return found
+
+
+def fusable_fc_add(onnx_path):
+    """Names of the Add nodes still fusable into a FullyConnected as a post-op; [] once unfused."""
+    return [add.name or add.output[0] for add, _, _ in _fc_adds(onnx.load(str(onnx_path)).graph)]
+
+
+def unfuse_fc_add(onnx_path):
+    """Rewrites the ONNX in place: the non-constant operand of every Add on a FullyConnected output gets + 0*(that
+    output). Same outputs; idempotent, a file with nothing fusable is not touched."""
+    model = onnx.load(str(onnx_path))
+    g = model.graph
+    sites = _fc_adds(g)
+    if not sites:
+        return
+    names = {i.name for i in g.initializer} | {t for n in g.node for t in n.output} | {i.name for i in g.input}
+    types = {v.name: v.type.tensor_type.elem_type
+             for v in onnx.shape_inference.infer_shapes(model).graph.value_info} | \
+            {v.name: v.type.tensor_type.elem_type for v in list(g.input) + list(g.output)} | \
+            {i.name: i.data_type for i in g.initializer}
+
+    def fresh(base):
+        name = base
+        while name in names:
+            name += '_'
+        names.add(name)
+        return name
+
+    for add, fc, other in sites:
+        base = add.name or add.output[0]
+        # DECISION: zero in the FC output's type, float32 when shape inference cannot tell (RP-OD exports float32)
+        dtype = onnx.helper.tensor_dtype_to_np_dtype(types.get(fc) or onnx.TensorProto.FLOAT)
+        zero, z, o = fresh(f'{base}_unfuse_zero'), fresh(f'{base}_unfuse_z'), fresh(f'{base}_unfuse_o')
+        g.initializer.append(nh.from_array(np.array(0, dtype), zero))
+        g.node.extend([oh.make_node('Mul', [fc, zero], [z], name=z),
+                       oh.make_node('Add', [other, z], [o], name=o)])
+        add.input[list(add.input).index(other)] = o
     _toposort(g)
     onnx.checker.check_model(model)
     onnx.save(model, str(onnx_path))

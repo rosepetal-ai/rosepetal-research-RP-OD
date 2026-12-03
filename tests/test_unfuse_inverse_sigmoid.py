@@ -9,9 +9,7 @@ import onnx
 from onnx import TensorProto, helper, numpy_helper
 import onnxruntime as ort
 import pytest
-import torch
 
-from rpod import RPOD
 from rpod.engine.exporter import unfuse_inverse_sigmoid, fusable_inverse_sigmoid  # unfuse first: the red check names it
 
 ATOL = 1e-6
@@ -134,21 +132,3 @@ def test_unfuse_accepts_str(tmp_path):
     assert fusable_inverse_sigmoid(str(path)) == []
     assert_log_depends_on_other_operand(path)
 
-
-def test_export_without_unfuse_keeps_the_fusable_add(trained_ckpt, tmp_path, monkeypatch):
-    """The decoder adds inverse_sigmoid(reference) to the pre_bbox_head output: without the fix it stays fusable."""
-    monkeypatch.setattr('rpod.engine.exporter.unfuse_inverse_sigmoid', lambda p: None)
-    out = RPOD(trained_ckpt).export(tmp_path / 'fused')
-    assert fusable_inverse_sigmoid(out / 'model.onnx')
-
-
-def test_export_unfuses_the_decoder(trained_ckpt, tmp_path, monkeypatch):
-    m = RPOD(trained_ckpt)
-    path = m.export(tmp_path / 'unfused') / 'model.onnx'
-    assert fusable_inverse_sigmoid(path) == []
-    assert_log_depends_on_other_operand(path)
-    # DECISION: "outputs unchanged" = same ORT outputs as the same checkpoint exported with the unfuse disabled
-    monkeypatch.setattr('rpod.engine.exporter.unfuse_inverse_sigmoid', lambda p: None)
-    fused = m.export(tmp_path / 'fused') / 'model.onnx'
-    feeds = {'images': torch.rand(1, 3, *m.imgsz, generator=torch.Generator().manual_seed(0)).numpy()}
-    assert_same_outputs(run(fused, feeds), run(path, feeds))
